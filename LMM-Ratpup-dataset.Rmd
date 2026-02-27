@@ -1,0 +1,792 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+```{r}
+#install.packages("WWGbook")
+library(WWGbook)
+```
+
+```{r}
+pkgs <- c("nlme", "lattice", "emmeans", "effects", "ggplot2")
+to_install <- pkgs[!pkgs %in% installed.packages()[, "Package"]]
+if (length(to_install)) install.packages(to_install, dependencies = TRUE)
+invisible(lapply(pkgs, library, character.only = TRUE))
+```
+
+The Rat Pup data, provided by Jose Pinheiro and Doug Bates in Mixed-Effects Models in S and S-PLUS (2000), come from a study of 30 female rats randomly assigned to three treatment doses: high, low, or control. Three rats in the high-dose group died, leaving no data for their litters. Litter sizes ranged from 2 to 18 pups. The design is unbalanced due to unequal numbers of litters and pups per treatment.
+
+```{r}
+data(ratpup, package = "WWGbook")
+attach(ratpup)
+head(ratpup)
+str(ratpup)
+```
+
+The Rat Pup data are from a cluster-randomized trial with two levels: litters (clusters) assigned to treatments, and pups nested within litters. Pup birth weights within a litter are correlated due to shared maternal environment. Models include random litter effects and fixed treatment effects. A two-level random intercept model is used to compare mean pup birth weights across treatment doses, accounting for variation between litters and within litters.
+
+```{r}
+library(dplyr)
+library(gt)
+
+head(ratpup) %>% gt() %>% tab_header( title = "Ratpup Data", subtitle = "first rows" )
+
+```
+
+Rat Pup (Level 1) Variables <br> - PUPID: Unique identifier for each rat pup<br> - WEIGHT: Birth weight of the rat pup (dependent variable)<br> - SEX: Sex of the rat pup (male, female)<br> <br> Litter (Level 2) Variables <br> - LITTER: Litter ID number <br> - TREATMENT: Dose level of the experimental compound assigned to the litter (high, low, control) <br> - LITSIZE: Litter size (number of pups per litter)<br>
+
+```{r}
+library(dplyr)
+
+ratpup %>% 
+  group_by(treatment, sex) %>%
+  summarise(
+    mean_weight = mean(weight, na.rm = TRUE),
+    sd_weight   = sd(weight, na.rm = TRUE),
+    min_weight  = min(weight, na.rm = TRUE),
+    max_weight  = max(weight, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  gt()
+```
+
+The high- and low-dose treatments are associated with lower mean birth weights compared to the control group. Male pups have higher mean birth weights than female pups across all treatments.
+
+We use box plots to compare birth weight distributions by treatment and sex, with panels for each treatment and box plots for each sex within treatment.
+
+```{r}
+
+library(ggplot2)
+
+ratpup$treatment <- factor(ratpup$treatment,
+                           levels = c("Control", "Low", "High"))
+
+ggplot(ratpup, aes(x = interaction(sex, treatment), y = weight, fill = treatment)) +
+  geom_boxplot() +
+  labs(
+    title = "Rat pup birth weights by sex and treatment",
+    x = "Sex × Treatment",
+    y = "Birth Weight"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+Boxplots show lower birth weights in high- and low-dose groups than in the control. Male pups are heavier than females in low and control groups, but not in the high group. Distributions are roughly symmetric. Variances are similar by sex within treatments but differ across treatments. Potential outliers are present.
+
+Let's look for a Litter-level effects, such as litter size.
+
+```{r}
+# Reorder litter levels by litsize (ascending)
+ratpup <- ratpup %>%
+  mutate(litter = factor(litter, levels = unique(litter[order(litsize)])))
+
+# Plot
+ggplot(ratpup, aes(x = litter, y = weight, fill = sex)) +
+  geom_boxplot() +
+  facet_grid(sex ~ treatment) +
+  labs(
+    title = "Rat pup birth weights across litters, split by treatment and sex",
+    x = "Litter (ordered by litter size)",
+    y = "Birth Weight"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5))
+
+```
+
+These boxplots shows birth weights decrease with litter size in all groups except low-dose males.
+
+We will consider this relationship in the models.
+
+We start with so called "loaded" model and we include all possible terms.
+
+Model type: Two-level model with a loaded mean structure Fixed effects:<br> - Treatment <br> - Sex <br> - Litter size <br> - Treatment × sex interaction <br> - Random effects: Intercept for each litter <br>
+
+Residuals: <br>- Independent and identically distributed (given fixed and random effects) <br>- Constant variance across treatment and sex (more on this soon)
+
+### Mixed Model Formula
+
+$$
+\text{WEIGHT}_{ij} = \beta_{0} 
++ \beta_{1}\,\text{TREAT1}_{j}
++ \beta_{2}\,\text{TREAT2}_{j}
++ \beta_{3}\,\text{SEX1}_{ij}
++ \beta_{4}\,\text{LITSIZE}_{j}
++ \beta_{5}(\text{TREAT1}_{j} \times \text{SEX1}_{ij})
++ \beta_{6}(\text{TREAT2}_{j} \times \text{SEX1}_{ij})
++ u_{j} + \varepsilon_{ij}
+$$
+
+**Fixed effects:** $$
+\beta_{0}, \;\beta_{1}, \;\beta_{2}, \;\beta_{3}, \;\beta_{4}, \;\beta_{5}, \;\beta_{6}
+$$
+
+**Random effects:** $$
+u_{j} \;(\text{litter-level intercept}), \quad \varepsilon_{ij} \;(\text{residual error})
+$$
+
+![](images/clipboard-2741125628.png)
+
+-   **Dependent variable**:
+    -   $WEIGHT_{ij}$
+-   **Level 2 predictors**:
+    -   $TREAT1_j$: indicator for high treatment\
+    -   $TREAT2_j$: indicator for low treatment
+-   **Level 1 predictor**:
+    -   $SEX1_{ij}$: indicator for female rat pups
+-   **Fixed effects**:
+    -   $WEIGHT_{ij}$ depends linearly on $\beta$ parameters\
+    -   $\beta_{0}$: intercept (expected weight for males in the control group when $LITSIZE_j = 0$)
+        -   Not directly interpretable since litter size = 0 is outside the data range\
+        -   (Could center $LITSIZE$ to make intercept meaningful)\
+    -   $\beta_{1}, \beta_{2}$: effects of high and low treatment vs. control\
+    -   $\beta_{3}$: effect of sex (female vs. male)\
+    -   $\beta_{4}$: effect of litter size ($LITSIZE_j$)\
+    -   $\beta_{5}, \beta_{6}$: treatment × sex interaction effects
+-   **Random effects**:
+    -   $u_j$: random intercept for litter $j$\
+    -   Distribution:\
+        $$
+        u_j \sim N(0, \sigma^2_{litter})
+        $$\
+    -   $\sigma^2_{litter}$ = variance of random litter effects
+-   **Residuals**:
+    -   $\varepsilon_{ij}$: residual for pup $i$ in litter $j$\
+    -   Distribution:\
+        $$
+        \varepsilon_{ij} \sim N(0, \sigma^2)
+        $$
+
+We will re-code variable SEX as SEX1 to be indicator variable for female, and will be reference variable for males.
+
+The original variable SEX is categorical with two levels: male and female.
+
+-   Regression models (including LMMs) need categorical predictors to be coded numerically.
+-   We create an indicator (dummy) variable called SEX1:
+-   SEX1 = 1 if the pup is female
+-   SEX1 = 0 if the pup is male
+
+```{r}
+ratpup$sex1[sex == "Female"] <- 1
+ratpup$sex1[sex == "Male"] <- 0
+```
+
+### Model 0
+
+Let's fit Ordinary Least Squares (OLS)
+
+```{r}
+model0 <- lm(weight ~ treatment + sex1 + litsize + treatment:sex1, 
+              data = ratpup)
+summary(model0, correlation = TRUE)
+AIC(model0)
+BIC(model0)
+```
+
+Assume, we would be happy with that output, how do we interepret the coefficients.<br> (Intercept) = 8.24 Expected birth weight for male pups in the control group, when litter size = 0. <br> - treatmentLow = –0.46 Male pups in the low-dose group weigh 0.46 units less than males in the control group. <br> - treatmentHigh = –0.99 Male pups in the high-dose group weigh 0.99 units less than males in the control group. <br> - sex1 = –0.34 Female pups weigh 0.34 units less than males in the control group. <br> - litsize = –0.12 Each additional pup in a litter is associated with a 0.12 unit decrease in birth weight. <br> - treatmentLow:sex1 = 0.07 The female–male weight difference in the low-dose group is 0.07 units larger than in the control group. <br> - treatmentHigh:sex1 = 0.18 The female–male weight difference in the high-dose group is 0.18 units larger than in the control group.<br>
+
+For comparision with the LMM below, we added correlation matrix that shows how the fixed effect estimates are correlated with each other (due to collinearity in the predictors) and AIC, BIC criteria.<br>
+
+Next, we could add a factor(litter) in lm() to creates a fixed effect / dummy variable for each litter, using up a parameter per litter. Disavantages:<br> - use up a parameter for every litter, which can be wasteful if you have many litters <br> - cannot easily generalise beyond the litters in your dataset (fitting those exact ones) <br> - Degrees of freedom shrink fast, so inference on treatment effects can get unstable.<br>
+
+Instead, we use one random effect to capture litters. We use a single variance parameter $\sigma^2_{\text{litter}}$ that measures the variability in baseline responses attributable to differences between litters.<br>
+
+### Model 1
+
+We fit Linear Mixed Model, we have the same variables, that we call fixed effects, and we add random effect.
+
+"random = \~ 1 \| litter" specifies a random intercept for each litter. This means the model allows the intercept to vary across litters, as indicated by \~ 1.
+
+```{r}
+model1 <- lme(weight ~ treatment + sex1 + litsize + treatment:sex1, 
+              random = ~ 1 | litter, data = ratpup, method = "REML")
+summary(model1)
+```
+
+Display correlations between coefficient estimates on a heatmap
+
+```{r}
+corr_mat <- summary(model1)$corFixed
+library(corrplot)
+
+corrplot(corr_mat, 
+         method = "color", 
+         addCoef.col = "black", 
+         tl.col = "black", 
+         number.cex = 0.7, 
+         tl.srt = 45)
+
+```
+
+Correlations between coefficient estimates arise when predictors are correlated, making it difficult for the model to disentangle their individual effects.<br> - Correlations between coefficient estimates do reflect collinearity among predictors.<br> - If predictors overlap (are correlated), the model has trouble separating their contributions.<br> - This does indeed make individual effects harder to interpret.<br>
+
+Model diagnostics 1. Residual diagnostics (level-1 errors), plot Residuals vs Fitted values
+
+```{r}
+plot(model1,
+     resid(., type = "pearson") ~ fitted(.),
+     abline = 0,
+     main = "Residuals vs Fitted (Pearson)")
+```
+
+The plot should look like a random cloud around 0, no funnel shape, no systematic curve.<br>
+
+1b. Q–Q plot of residuals
+
+```{r}
+res_p <- resid(model1, type = "pearson")
+qqnorm(res_p, main = "Q–Q Plot: Pearson residuals"); qqline(res_p)
+```
+
+The points should fall roughly on the line (residuals approximately normal).<br>
+
+1c. Histogram of residuals
+
+```{r}
+hist(res_p, breaks = "FD", main = "Histogram: Pearson residuals", xlab = "Residual")
+```
+
+Graph should be symmetric and bell-shaped, not skewed or multi-modal.<br>
+
+1d. Scale–Location plot: \|residuals\| vs fitted
+
+```{r}
+abs_res <- abs(res_p)
+plot(fitted(model1), abs_res,
+     xlab = "Fitted", ylab = "|Pearson residual|",
+     main = "Scale–Location Check")
+lines(lowess(fitted(model1), abs_res))
+```
+
+It makes variance issues easier to spot than in the raw residuals plot as the absolute values remove sign information. The line should be roughly flat (constant variance assumption holds).<br>
+
+2.  Residuals vs predictors
+
+```{r}
+par(mfrow = c(1, 2))
+plot(ratpup$litsize, res_p, xlab = "litsize", ylab = "Pearson residual",
+     main = "Residuals vs litsize"); abline(h = 0, lty = 2)
+
+boxplot(res_p ~ ratpup$treatment, main = "Residuals by treatment", ylab = "Pearson residual")
+par(mfrow = c(1, 1))
+
+```
+
+If no clear trend, linearity of litsize effect is reasonable.<br>
+
+For boxplot medians near 0, similar spread across groups - homogeneity of variance across treatment levels.
+
+3.  Random effects diagnostics. <br> Our model has random = \~ 1 \| litter, these random effects are litter-specific intercept deviations from the global intercept.
+
+```{r}
+re_list <- ranef(model1, condVar = TRUE) # extract Emirical Bayes Estimated EBLUPs
+# or use random.effects(model1)
+re_df <- as.data.frame(re_list)
+re_litter <- re_df[["estimate"]]
+```
+
+3a. Q–Q plot of random intercepts
+
+```{r}
+qqnorm(re_litter, main = "Q–Q Plot: Random intercepts (litter)"); qqline(re_litter)
+```
+
+The points close to line - random intercepts approximately normal.<br> <br> 3b. Caterpillar plot of litter intercepts
+
+```{r}
+plot(re_list, main = "Caterpillar plot: random intercepts by litter")
+```
+
+If litters scatter symmetrically around 0; wide spread indicates strong litter effects.<br>
+
+4.  Residuals by litter (facetted)
+
+```{r}
+library(ggplot2)
+
+# Build a data frame of fitted values and residuals by litter
+resid_df <- data.frame(
+  fitted = fitted(model1),
+  resid  = resid(model1, type = "pearson"),
+  litter = factor(model1$data$litter)   # ensure it's a factor
+)
+
+# Residuals vs fitted by litter (facetted)
+ggplot(resid_df, aes(x = fitted, y = resid)) +
+  geom_hline(yintercept = 0, linetype = 2, colour = "red") +
+  geom_point(alpha = 0.6, size = 1.5) +
+  facet_wrap(~ litter, scales = "free_x") +
+  labs(x = "Fitted values",
+       y = "Pearson residuals",
+       title = "Residuals vs Fitted by litter (Pearson)") +
+  theme_minimal(base_size = 11)
+```
+
+Each panel should show residuals centered near 0; no litter shows extreme patterns.<br>
+
+5.  Visualising fitted effects What are EMMs<br>
+
+-   Estimated Marginal Means (aka least-squares means) are model-based means adjusted for other terms in the model. In mixed models, they reflect the *population-level* (fixed-effects) predictions, marginalising over random effects.<br> Why use them?<br>
+-   They make the interaction interpretable on the original response scale with uncertainty (CIs) and support clean pairwise contrasts.
+
+```{r}
+emm_ts <- emmeans(model1, ~ treatment * sex1)
+# Convert emmeans object to a data frame with CIs
+emm_df <- as.data.frame(confint(emm_ts))  # contains emmean, lower.CL, upper.CL
+
+# Plot EMMs with 95% CIs
+ggplot(emm_df,
+       aes(x = treatment, y = emmean, colour = sex1, group = sex1)) +
+  geom_point(position = position_dodge(width = 0.3), size = 2) +
+  geom_errorbar(aes(ymin = lower.CL, ymax = upper.CL),
+                width = 0.15, position = position_dodge(width = 0.3)) +
+  geom_line(position = position_dodge(width = 0.3)) +
+  labs(x = "Treatment", 
+       y = "Estimated marginal mean",
+       colour = "Sex",
+       title = "EMMs: treatment × sex1 (95% CIs)") +
+  theme_minimal(base_size = 12)
+```
+
+We look for overlap vs separation of CIs to interpret interaction.<br> If Lines cross - evidence of interaction. If parallel lines with vertical shifts - main effects.<br> - Overlap: If CIs for two conditions overlap heavily, differences may be small/uncertain. - Non-overlap or clear separation: Suggests a meaningful difference (verify with contrasts). - Crossing lines: Interaction likely (effect of treatment depends on sex). - Parallel lines with vertical offset: Main effects without interaction.
+
+E.g. The model predicts that male tends to be higher than female across all treatments, but because the confidence intervals overlap at every treatment, these differences are not statistically significant.
+
+6.  Predicted means plot
+
+```{r}
+ratpup$sex1 <- factor(ratpup$sex, levels = c("Male", "Female"))
+
+med_lit <- median(ratpup$litsize, na.rm = TRUE)
+newdat <- expand.grid(treatment = levels(ratpup$treatment),
+                      sex1      = levels(ratpup$sex1),
+                      litsize   = med_lit)
+newdat$pred <- predict(model1, newdata = newdat, level = 0)
+
+ggplot(newdat, aes(x = treatment, y = pred, group = sex1, colour = sex1)) +
+  geom_point(position = position_dodge(width = 0.3)) +
+  geom_line(position = position_dodge(width = 0.3)) +
+  labs(y = "Predicted weight", title = "Predicted means by treatment × sex1\n(litsize at median)") +
+  theme_minimal()
+```
+
+Conveys the interaction effect visually; lines should be interpretable against your hypotheses. <br> The median and mean of `litsize` are likely similar (if the distribution isn’t too skewed), so the predicted values here are almost the same as the EMMs.
+
+**Model comparison**<br> At the end, let's checks whether it’s worth including random litter intercepts in the model. <br>
+
+$$
+\text{WEIGHT}_{ij} = \beta_{0} 
++ \beta_{1}\,\text{TREAT1}_{j}
++ \beta_{2}\,\text{TREAT2}_{j}
++ \beta_{3}\,\text{SEX1}_{ij}
++ \beta_{4}\,\text{LITSIZE}_{j}
++ \beta_{5}(\text{TREAT1}_{j} \times \text{SEX1}_{ij})
++ \beta_{6}(\text{TREAT2}_{j} \times \text{SEX1}_{ij})
++ u_{j} + \varepsilon_{ij}
+$$ - **Random effects**: - $u_j$: random intercept for litter $j$\
+- Distribution:\
+$$
+        u_j \sim N(0, \sigma^2_{litter})
+        $$\
+- $\sigma^2_{litter}$ = variance of random litter effects
+
+We are testing: - **Null hypothesis (H₀):** The simpler model without a random effect\
+$$
+    H_0 : \sigma_u^2 = 0
+    $$ - **Alternative hypothesis (H₁):** The mixed model with a random litter intercept\
+$$
+    H_a : \sigma_u^2 > 0
+    $$
+
+```{r}
+model1.0 <- gls(weight ~ treatment + sex1 + litsize + treatment:sex1, data = ratpup, method = "REML") 
+anova(model_fixed, model1)
+```
+
+If we have significant Likelyhood Ratio Test, the random litter effect improves model fit.
+
+### Model 2
+
+In **model.2**, we allow the **residual variances** for observations at different levels of treatment to differ.
+
+-   **High treatment:**\
+    $$
+    \varepsilon_{ij} \sim N\!\left(0, \sigma^2_{\text{high}}\right)
+    $$
+
+-   **Low treatment:**\
+    $$
+    \varepsilon_{ij} \sim N\!\left(0, \sigma^2_{\text{low}}\right)
+    $$
+
+-   **Control treatment:**\
+    $$
+    \varepsilon_{ij} \sim N\!\left(0, \sigma^2_{\text{control}}\right)
+    $$
+
+```{r}
+model2 <- lme(weight ~ treatment + sex1 + litsize +
+                       treatment:sex1, random = ~1 | litter, ratpup,
+                     method = "REML", 
+                     weights  = varIdent(form = ~1 | treatment))
+
+summary(model2)
+```
+
+We add an argument `weights = varIdent(form = ~ 1 | treatment)`.
+
+This tells the model: - Residual variances are not constant (heteroscedasticity). - The model should estimate a separate residual variance for each treatment group.
+
+```         
+-   Residual standard deviation (baseline) = 0.291.
+-   Control group (reference): multiplier = 1.0 (residual SD = 0.291.
+-   Low group: multiplier = 0.565 (residual SD = 0.291 × 0.565).
+-   High group: multiplier = 0.639 (residual SD = 0.291 × 0.639).
+-   Both treatment groups have smaller residual SDs than the control.
+```
+
+We are testing hypothesis that the variance across the treatment is contant.
+
+```{r}
+anova(model1, model2)
+```
+
+The result of this likelihood ratio test is significant (p \< 0.001), we choose the heterogeneous variances model (Model 2) as our preferred model at this stage of the analysis.
+
+We noticed earlier that High/Low treatments have similar residual variances but different to the Control group. We will put those two together.
+
+We consider separate residual variances for the combined high/low treatment group and for the control group:
+
+-   **High/Low treatment group**:\
+    $$
+    \varepsilon_{ij} \sim N(0, \sigma^2_{\text{high/low}})
+    $$
+
+-   **Control group**:\
+    $$
+    \varepsilon_{ij} \sim N(0, \sigma^2_{\text{control}})
+    $$
+
+```{r}
+#ratpup$trtgrp[treatment == "Control"] <- 1
+#ratpup$trtgrp[treatment == "Low" | treatment == "High"] <- 2
+ratpup$trtgrp <- ifelse(ratpup$treatment == "Control", 1, 2)
+
+model2b <- lme(weight ~ treatment + sex1 + litsize + treatment:sex1,
+                     random  = ~ 1 | litter, ratpup, method = "REML",
+                     weights = varIdent(form = ~1 | trtgrp))
+
+summary(model2b)
+```
+
+We test the hypothesis that the variances for High and Low are the same.
+
+```{r}
+anova(model2, model2b)
+```
+
+The test statistic follows a $\chi^2$ distribution with 1 degree of freedom. Since the result is not significant ($p = 0.27$), we retain the simpler nested model (same variances for High & Low).
+
+Finally, we apply a likelihood ratio test to decide whether to keep the grouped heterogeneous error variances in model 2b or to use the simpler homogeneous error variance model 1.
+
+```{r}
+anova(model1, model2b)
+```
+
+The likelihood ratio test is significant ($p < 0.001$), so we select the pooled heterogeneous residual variances model (Model 3.2B) as the preferred model.
+
+```{r}
+summary(model2b)
+```
+
+\
+We test whether the treatment × sex interaction improves model fit:\
+$$
+H_0 : \beta_5 = \beta_6 = 0 \quad \text{vs.} \quad H_a : \text{at least one of } \beta_5, \beta_6 \neq 0
+$$
+
+```{r}
+anova(model2b)
+```
+
+\`anova()' (Type I F-test, evaluating fixed effects sequentially) tell us if the last variable is significant. <br>
+
+We remove the TREATMENT × SEX interaction (p = 0.73). <br>
+
+### Model 3
+
+Next we look at the treatment fixed effect. For this run a likelihood ratio test (LRT), which rigorously compares two nested models using maximum likelihood (ML). <br>
+
+First, fit the reference model3 using ML. Then, fit a nested model3a without the treatment term, also using ML.<br>
+
+Difference between ML and REML method below. **Maximum Likelihood (ML)** - Estimates fixed effects and variance components together.\
+- Slightly biased estimates of variance components (does not adjust for df lost when estimating fixed effects).\
+- Used for comparing models with different **fixed effects** (e.g., likelihood ratio tests, AIC/BIC).
+
+**Restricted Maximum Likelihood (REML)** - Adjusts the likelihood to account for estimation of fixed effects, giving **unbiased variance component estimates**.\
+- Not valid for comparing models with different **fixed effects** (adjustment depends on fixed effect structure).\
+- Suitable for comparing models that differ only in **random effects structure**.
+
+**Rule of thumb:**\
+Use **ML** for testing fixed effects, then refit the final model with **REML** to report variance components and fixed effect estimates.
+
+```{r}
+model3 <- lme(weight ~ treatment + sex1 + litsize, random = ~1 | litter, ratpup, method = "ML", weights = varIdent(form = ~1 | trtgrp))
+
+model3a <- lme(weight ~ sex1 + litsize, random = ~1 | litter, ratpup, method = "ML", weights = varIdent(form = ~1 | trtgrp))
+
+summary(model3)
+summary(model3a)
+```
+
+```{r}
+anova(model3, model3a)
+```
+
+The nested model is rejected and we retain interaction term in our model (model3).
+
+The model can be written as:
+
+$$
+\text{WEIGHT}_{ij} = \beta_0 
++ \beta_1 \,\text{TREAT1}_{j}
++ \beta_2 \,\text{TREAT2}_{j}
++ \beta_3 \,\text{SEX1}_{ij}
++ \beta_4 \,\text{LITSIZE}_{j}
++ u_j + \varepsilon_{ij}
+$$
+
+where
+
+-   $u_j \sim N(0, \sigma_u^2)$ is the random intercept for litter $j$,\
+-   $\varepsilon_{ij} \sim N(0, \sigma^2_{g})$ is the residual for pup $i$ in group $g \in \{\text{control}, \text{high/low}\}$,\
+-   and the residual variance differs by treatment group via the `varIdent` structure:\
+    $$
+    \sigma^2_g =
+    \begin{cases}
+    \sigma^2_{\text{control}}, & g = \text{control} \\
+    \sigma^2_{\text{high/low}}, & g = \text{high or low}
+    \end{cases}
+    $$
+
+```{r}
+# Extract coefficients table from summary
+coefs <- summary(model3)$tTable %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("Term")
+
+# Display with gt
+coefs %>%
+  gt() %>%
+  fmt_number(
+    columns = where(is.numeric),  # all numeric columns
+    decimals = 3
+  ) %>%
+  tab_header(
+    title = "Model 3 Summary (Fixed Effects)",
+    subtitle = "Linear Mixed-Effects Model"
+  )
+```
+
+**Model Interpretation**<br> Treatment effects <br> - High dose pups weigh **0.86 g less** than control ($p < 0.01$).<br> - Low dose pups weigh **0.43 g less** than control ($p < 0.01$).<br>
+
+-   **Sex effect**
+    -   Female pups weigh **0.34 g less** than male pups ($p < 0.001$).<br>\
+-   **Litter size effect** <br>
+    -   Each additional pup in a litter decreases mean birth weight by **0.13 g** ($p < 0.001$). <br>
+    -   This matches the trend observed on comparative boxplot plot: larger litters tend to have smaller pups. <br>
+
+**Interpretation of random effect variances**<br> - **Random effect (Intercept \| litter)** <br> - Variance = 0.083 (StdDev = 0.288) <br> - Represents variability in baseline birth weights **across litters**.<br>\
+- Litters differ in their average pup weight by about **0.29 g** around the overall mean. <br> <br> - **Residual** <br> - Variance = 0.091 (StdDev = 0.302) <br> - Represents variability **within litters**, i.e., differences among pups from the same litter. <br> - Individual pups deviate from their litter mean by about **0.30 g** on average. <br> <br> Between-litter and within-litter variability are of **similar size**, meaning both contribute substantially to variation in birth weights.
+
+#### Predicted values
+
+$$
+\text{WEIGHT}_{ij} = 8.33 
+- 0.36 \cdot \text{TREAT1}_{j} 
+- 0.43 \cdot \text{TREAT2}_{j} 
+- 0.34 \cdot \text{SEX}_{ij} 
+- 0.13 \cdot \text{LITSIZE}_{j} 
++ \hat{u}_{j}
+$$
+
+Group-specific equations from model3
+
+-   **Dummy variables**
+    -   $TREAT1_j$: 1 if high-dose, 0 otherwise.\
+    -   $TREAT2_j$: 1 if low-dose, 0 otherwise.\
+    -   $SEX1_{ij}$: 1 if female pup, 0 if male.\
+    -   $LITSIZE_j$: continuous litter size.\
+-   $\hat{u}_j$: predicted random intercept (EBLUP) for litter $j$.
+
+model3 can be written separately for each treatment group:
+
+-   **High-dose**\
+    $$
+    \text{WEIGHT}_{ij} = 7.47 - 0.34 \cdot SEX1_{ij} - 0.13 \cdot LITSIZE_{j} + \hat{u}_{j}
+    $$
+
+-   **Low-dose**\
+    $$
+    \text{WEIGHT}_{ij} = 7.90 - 0.34 \cdot SEX1_{ij} - 0.13 \cdot LITSIZE_{j} + \hat{u}_{j}
+    $$
+
+-   **Control**\
+    $$
+    \text{WEIGHT}_{ij} = 8.33 - 0.34 \cdot SEX1_{ij} - 0.13 \cdot LITSIZE_{j} + \hat{u}_{j}
+    $$
+
+1.  **Population-averaged prediction** (fixed effects only; no $u_j$)
+    -   “Average pup weight given treatment, sex, litter size.”
+2.  **Subject-specific (litter-specific) prediction** (fixed effects + $\hat{u}_j$, the EBLUP)
+    -   “Prediction for a specific litter, adjusted by its deviation from the average.”
+
+```{r}
+# population-averaged (ignore random effects)
+pred_pop <- predict(model3, level = 0)
+
+# litter-specific (include random intercepts)
+pred_litter <- predict(model3, level = 1)
+```
+
+### What are EBLUPs and how are they calculated?
+
+In a random–intercept LMM $$
+y_{ij}=X_{ij}\beta+u_j+\varepsilon_{ij},\quad
+u_j\sim N(0,\sigma_u^2),\ \varepsilon_{ij}\sim N(0,\sigma^2),
+$$ the **EBLUP** for litter $j$ is the model’s estimate $\hat u_j$ of the random intercept, computed using the fitted variance components $\hat\sigma_u^2,\hat\sigma^2$ and fixed-effect estimates $\hat\beta$.
+
+#### Closed form (random intercept)
+
+Let $n_j$ be the number of pups in litter $j$, $\bar y_j$ the mean response in litter $j$, and $\bar x_j$ the litter-average of the fixed-effects covariates. For litter $j$ with response vector $y_j$, design matrices $X_j$ (fixed) and $Z_j$ (random; here a column of 1’s), $$
+\hat{u}_j
+= \hat{\sigma_u}^2 \, Z_j^\top V_j^{-1} \big( y_j - X_j \hat{\beta} \big),
+\quad
+V_j = Z_j \hat{\sigma_u}_u^2 Z_j^\top + \hat{\sigma}^2 I_{n_j}
+$$ **Extracting EBLUPs**
+
+``` r
+# litter-level EBLUPs (random intercepts)
+eblups <- ranef(model3)
+head(eblups)
+```
+
+#### Model3 diagnostics
+
+**Conditional raw residuals**
+
+- They are the differences between the **observed outcome** \((y_{ij})\) and the **predicted value** from the model including both:
+  - the fixed effects \((\hat{\beta})\), and  
+  - the litter-specific random effect \((\hat{u}_j\), the EBLUP).  
+<br>  
+- Formula:  
+\[
+\hat{\varepsilon}_{ij} = y_{ij} - \big(X_{ij}\hat{\beta} + \hat{u}_j\big)
+\]
+
+- The residuals are conditional on the litter-specific effect —  
+  they measure model fit after accounting for both fixed effects and the estimated random intercepts.
+
+```{r}
+ratpup$resid <- resid(model3, type = "pearson")  # or type = "response"
+
+##Histograms of residuals by treatment group
+ggplot(ratpup, aes(x = resid)) +
+  geom_histogram(bins = 20, fill = "steelblue", color = "white") +
+  facet_wrap(~ trtgrp, nrow = 2) +
+  labs(
+    title = "Histograms of residuals by treatment group",
+    x = "Residuals",
+    y = "Count"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+##Normal Q-Q plots of residuals by treatment group 
+ggplot(ratpup, aes(sample = resid)) +
+  stat_qq(color = "steelblue") +
+  stat_qq_line(color = "red") +
+  facet_wrap(~ trtgrp, nrow = 2) +
+  labs(
+    title = "Normal Q-Q plots of residuals by treatment group",
+    x = "Theoretical Quantiles",
+    y = "Sample Quantiles"
+  ) +
+  theme_minimal()
+```
+
+
+```{r}
+# Add fitted values and conditional raw residuals
+ratpup$pred  <- predict(model3, level = 1)            # fitted values with EBLUPs
+ratpup$resid <- resid(model3, type = "pearson")       # conditional residuals
+
+# Figure 3.6: Residuals vs. predicted values by treatment group
+ggplot(ratpup, aes(x = pred, y = resid)) +
+  geom_point(alpha = 0.6, color = "steelblue") +
+  facet_wrap(~ trtgrp, nrow = 2) +
+  labs(
+    title = "Conditional raw residuals vs. predicted values",
+    x = "Predicted Values",
+    y = "Residuals"
+  ) +
+  theme_minimal()
+
+```
+Appears to satisfie assymption about constant variance. Some outlier, id 66 from Control group. We could potentially remove it and check the model.
+
+```{r}
+data<- ratpup
+data$pred<-pred_litter
+```
+
+```{r}
+# Add fitted values and studentized (normalized) residuals
+ratpup$pred       <- predict(model3, level = 1)                 # fitted values with EBLUPs
+ratpup$stud_resid <- resid(model3, type = "normalized")         # studentized residuals
+
+# Figure: Studentized residuals vs. predicted values by treatment group
+ggplot(ratpup, aes(x = pred, y = stud_resid)) +
+  geom_point(alpha = 0.6, color = "darkred") +
+  facet_wrap(~ trtgrp, nrow = 2) +
+  labs(
+    title = "Studentized residuals vs. predicted values",
+    x = "Predicted Values",
+    y = "Studentized Residuals"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Compute studentized residuals
+ratpup$stud_resid <- resid(model3, type = "normalized")
+
+# Comparative boxplots of studentized residuals by litter
+ggplot(ratpup, aes(x = factor(litter), y = stud_resid)) +
+  geom_boxplot(fill = "lightblue", color = "black") +
+  labs(
+    title = "Studentized residuals by litter",
+    x = "Litter",
+    y = "Studentized Residuals"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+```
+
+There appears and outlier (obs 66) in litter 6.
+
+
+
+
+## APPENDIX
+
+### Types of F-tests for Fixed Effects
+
+| Test Type | Description | When to Use |
+|----------------------|-------------------------|-------------------------|
+| **Type I (sequential)** | Tests each effect **in the order entered** into the model; each effect is adjusted for those that come **before**, but not after. | Balanced designs, or when order of predictors reflects theory (hierarchical entry). |
+| **Type II (marginal)** | Tests each effect **after all others**, but **without interactions** involving that effect. | Common for main-effect models without strong interactions. |
+| **Type III (partial)** | Tests each effect **after all others**, including interactions. | Standard in many software (e.g., SAS, SPSS); used when interactions are important. |
